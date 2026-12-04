@@ -5,18 +5,45 @@ Run inside the backend container:
 """
 
 import os
+from io import BytesIO
 from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
+from pypdf import PdfWriter
+from pypdf.annotations import FreeText
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
 
 from care.emr.resources.questionnaire.spec import QuestionnaireWriteSpec
 from care.security.permissions.questionnaire import QuestionnairePermissions
 from care.utils.tests.base import CareAPITestBase
 from vg_care_ai.llm import DraftModel, ProviderFailedError
 
-PDF = b"%PDF-1.4\n%synthetic blank form\n"
+
+def make_pdf(field_value=None, free_text=False):
+    """A synthetic one-page PDF; optionally with a filled form field or reader-added text."""
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    if field_value is not None:
+        field = DictionaryObject(
+            {
+                NameObject("/FT"): NameObject("/Tx"),
+                NameObject("/T"): TextStringObject("name"),
+                NameObject("/V"): TextStringObject(field_value),
+            }
+        )
+        writer.root_object[NameObject("/AcroForm")] = DictionaryObject(
+            {NameObject("/Fields"): ArrayObject([writer._add_object(field)])}  # noqa: SLF001
+        )
+    if free_text:
+        writer.add_annotation(0, FreeText(text="Synthetic", rect=(10, 10, 90, 30)))
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+PDF = make_pdf()
 
 DRAFT = DraftModel.model_validate(
     {
@@ -108,13 +135,14 @@ class DraftTests(CareAPITestBase):
         data = {
             "file": SimpleUploadedFile("f.pdf", content, "application/pdf"),
             "facility": str(self.facility.external_id),
+            "blank_confirmed": "true",
             **extra,
         }
         return self.client.post(self.url, data, format="multipart")
 
     @mock.patch(
         "vg_care_ai.viewsets.questionnaire.generate_draft",
-        side_effect=lambda _p, _pdf, _t, convert: (convert(DRAFT), "test-model"),
+        side_effect=lambda _p, _pdf, _t, convert, scope: (convert(DRAFT), "test-model"),
     )
     def test_happy_path(self, _):
         self.allow_write()
@@ -153,6 +181,24 @@ class DraftTests(CareAPITestBase):
         self.allow_write()
         self.assertEqual(self.post().status_code, 400)
 
+    @mock.patch("vg_care_ai.viewsets.questionnaire.generate_draft")
+    def test_refuses_without_blank_declaration(self, gen):
+        self.allow_write()
+        self.assertEqual(self.post(blank_confirmed="").status_code, 400)
+        gen.assert_not_called()
+
+    @mock.patch("vg_care_ai.viewsets.questionnaire.generate_draft")
+    def test_refuses_filled_in_pdfs(self, gen):
+        # Review finding 23: nothing with entries in it leaves the server.
+        self.allow_write()
+        for content in (
+            make_pdf(field_value="Synthetic Patient"),
+            make_pdf(free_text=True),
+            b"%PDF-1.4 damaged",
+        ):
+            self.assertEqual(self.post(content).status_code, 400)
+        gen.assert_not_called()
+
     def test_missing_fields(self):
         self.allow_write()
         res = self.client.post(self.url, {"facility": str(self.facility.external_id)})
@@ -169,8 +215,11 @@ class DraftTests(CareAPITestBase):
         env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(self.post().status_code, 503)
-        # Vertex without a GCP project
-        self.assertEqual(self.post(provider="vertex").status_code, 503)
+        # Vertex without a GCP project (the dev container may have one set)
+        with override_settings(
+            PLUGIN_CONFIGS={"vg_care_ai": {"VG_AI_GCP_PROJECT": ""}}
+        ):
+            self.assertEqual(self.post(provider="vertex").status_code, 503)
 
     @mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     @mock.patch("vg_care_ai.llm.anthropic.Anthropic")
@@ -206,6 +255,10 @@ class DraftCacheTests(CareAPITestBase):
             llm.generate_draft("anthropic", b"%PDF-1.4 other", "t")
         self.assertEqual(provider.call_count, 2)
         self.assertEqual(first[0], second[0])
+        with mock.patch.dict(llm.PROVIDERS, {"anthropic": provider}):
+            # Another facility's identical upload is not served from this cache.
+            llm.generate_draft("anthropic", b"%PDF-1.4 synthetic", "t", scope="other")
+        self.assertEqual(provider.call_count, 3)
         self.assertEqual(second[1], "test-model")
 
     def test_failed_conversion_is_not_cached(self):

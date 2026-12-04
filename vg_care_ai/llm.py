@@ -220,16 +220,19 @@ PROVIDERS = {"anthropic": _call_anthropic, "vertex": _call_vertex}
 
 
 DRAFT_CACHE_SECONDS = 24 * 60 * 60
+# Bump to drop every cached draft (e.g. after a prompt or schema change).
+DRAFT_CACHE_VERSION = "2"
 
 
-def generate_draft(provider: str, pdf: bytes, title: str, convert=None):
+def generate_draft(provider: str, pdf: bytes, title: str, convert=None, scope=""):
     """Return (draft, model name), or (convert(draft), model name) when given.
 
     Re-uploading the same PDF (same provider, model and title hint) within a day
     reuses the earlier model output instead of paying for a second call. Output is
     cached only after `convert` succeeds, so a draft that fails conversion is
     re-asked on retry. Prompt caching doesn't help here: the system prompt is below
-    the minimum cacheable prefix and every PDF differs.
+    the minimum cacheable prefix and every PDF differs. `scope` (the facility) keeps
+    one facility's drafts out of another's cache.
     """
     model_setting = (
         plugin_settings.VG_AI_ANTHROPIC_MODEL
@@ -237,9 +240,9 @@ def generate_draft(provider: str, pdf: bytes, title: str, convert=None):
         else plugin_settings.VG_AI_GEMINI_MODEL
     )
     digest = hashlib.sha256(
-        pdf + f"\0{provider}\0{model_setting}\0{title}".encode()
+        pdf + f"\0{provider}\0{model_setting}\0{title}\0{scope}".encode()
     ).hexdigest()
-    key = f"vg_care_ai:draft:{digest}"
+    key = f"vg_care_ai:draft:v{DRAFT_CACHE_VERSION}:{digest}"
     convert = convert or (lambda draft: draft)
     if hit := cache.get(key):
         return convert(DraftModel.model_validate_json(hit["draft"])), hit["model"]

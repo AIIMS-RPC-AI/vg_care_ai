@@ -15,6 +15,7 @@ requirements = [
     "pydantic",
     "anthropic",
     "google-genai",
+    "pypdf>=5",
 ]
 
 setup(
